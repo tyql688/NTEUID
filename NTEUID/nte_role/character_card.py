@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from functools import lru_cache
 
-from PIL import Image, ImageOps, ImageDraw
+from PIL import Image, ImageOps, ImageDraw, ImageChops
 
 from gsuid_core.pool import to_thread
 from gsuid_core.utils.image.convert import convert_img
@@ -44,6 +45,9 @@ from ..utils.sdk.tajiduo_model import (
 
 WIDTH = 1100
 BODY_TOP = 248
+BODY_HEIGHT = 880
+INFO_X = 620
+ART_BLEED = 32
 GAP = 28
 TEX = Path(__file__).parent / "texture2d" / "character"
 
@@ -99,6 +103,25 @@ def _fade_mask(size: tuple[int, int], start: int, end: int, *, horizontal: bool 
     return Image.composite(Image.new("L", size, end), Image.new("L", size, start), gradient)
 
 
+@lru_cache(maxsize=1)
+def _landscape_art_mask() -> Image.Image:
+    # 左右各留同样的出血，让横图中心对齐属性栏左侧的可见区域。
+    width = INFO_X + 2 * ART_BLEED
+    right = Image.new("L", (width, BODY_HEIGHT), 255)
+    right.paste(_fade_mask((114, BODY_HEIGHT), 255, 0, horizontal=True), (width - 114, 0))
+    bottom = Image.new("L", right.size, 255)
+    bottom.paste(_fade_mask((width, 160), 255, 0), (0, BODY_HEIGHT - 160))
+    return ImageChops.multiply(right, bottom)
+
+
+@to_thread
+def _landscape_panel_art(image: Image.Image) -> Image.Image:
+    mask = _landscape_art_mask()
+    art = ImageOps.fit(image, mask.size, method=Image.Resampling.LANCZOS)
+    art.putalpha(ImageChops.multiply(art.getchannel("A"), mask))
+    return art
+
+
 def _custom_panel_art(image: Image.Image) -> Image.Image:
     is_landscape = image.width >= image.height
     panel_size = (WIDTH, 948) if is_landscape else (800, 948)
@@ -135,7 +158,7 @@ async def _draw_attrs(
     score: ScoreResult | None,
 ) -> None:
     for index, prop in enumerate(_visible_props(props, 9)):
-        x, y = 620, BODY_TOP + 160 + index * 64
+        x, y = INFO_X, BODY_TOP + 160 + index * 64
         canvas.alpha_composite(open_texture(TEX / "attr_bar.png"), (x, y))
         icon = await _prop_icon(prop.id, 40)
         if icon is not None:
@@ -510,15 +533,16 @@ async def _draw_character_art(canvas: Image.Image, character_id: str) -> Path | 
     if custom_art is not None:
         original_img_path, custom_art_img = custom_art
         art = _custom_panel_art(custom_art_img)
-        canvas.alpha_composite(art, (0 if art.width == WIDTH else -32, BODY_TOP - 48))
+        canvas.alpha_composite(art, (0 if art.width == WIDTH else -ART_BLEED, BODY_TOP - 48))
         return original_img_path
 
     art = await get_char_detail_img(character_id)
-    if art is not None:
-        canvas.alpha_composite(
-            art.convert("RGBA").resize((800, 948), Image.Resampling.LANCZOS),
-            (-32, BODY_TOP - 48),
-        )
+    if art is None:
+        return None
+    if art.width >= art.height:
+        canvas.alpha_composite(await _landscape_panel_art(art), (-ART_BLEED, BODY_TOP))
+    else:
+        canvas.alpha_composite(art.resize((800, 948), Image.Resampling.LANCZOS), (-ART_BLEED, BODY_TOP - 48))
     return None
 
 
@@ -542,7 +566,7 @@ async def draw_character_card_with_original(
     damage_h = _damage_section_height(damage) if damage is not None else 0
     height = (
         BODY_TOP
-        + 880
+        + BODY_HEIGHT
         + (GAP + gear_h if gear_h else 0)
         + (GAP + drive_h if drive_h else 0)
         + (GAP + damage_h if damage_h else 0)
@@ -558,7 +582,7 @@ async def draw_character_card_with_original(
     canvas.alpha_composite(title, (20, 26))
     draw = ImageDraw.Draw(canvas)
 
-    x, y = 620, BODY_TOP + 8
+    x, y = INFO_X, BODY_TOP + 8
     canvas.alpha_composite(open_texture(TEX / "base_info_bg.png"), (x, y))
     elem = await get_char_element_img(character.element_type.value)
     if elem is not None:
@@ -584,7 +608,7 @@ async def draw_character_card_with_original(
     await _draw_attrs(canvas, draw, character.properties, score)
     await _draw_skills(canvas, draw, character.skills, character.city_skills)
 
-    cursor = BODY_TOP + 880 + GAP
+    cursor = BODY_TOP + BODY_HEIGHT + GAP
     if gear_h:
         if suit_items:
             # 评分计算来源行：大评分块上方的既有间隙内，贴块左缘
