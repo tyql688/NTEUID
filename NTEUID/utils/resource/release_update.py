@@ -17,6 +17,7 @@ from pydantic import Field, BaseModel
 from tenacity import retry, wait_fixed, stop_after_delay, retry_if_exception
 
 from .release_files import RECEIPT, Digest, Manifest, write_verified
+from .RESOURCE_PATH import SKILL_HITS_FILE
 
 RESOURCE_URL = "https://cnb.cool/tyql688/NteMeta"
 
@@ -164,6 +165,11 @@ def sync_release(root: Path, *, force: bool = False, local_zip: Path | None = No
         needed = [
             name for name, digest in manifest.files.items() if name not in existing or not digest.matches(root / name)
         ]
+        # 同版旧清单尚未收录本地生成的逐击索引。切换版本时始终以新清单为准。
+        if local == raw and extras == {SKILL_HITS_FILE} and not needed and not stale_dirs:
+            index = root / SKILL_HITS_FILE
+            if not _is_link(index) and index.is_file():
+                extras.clear()
         if not needed and not extras and not stale_dirs:
             if raw != local:
                 staged.write_bytes(raw)

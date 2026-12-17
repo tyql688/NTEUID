@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import re
 from functools import lru_cache
-from dataclasses import replace, dataclass
+from dataclasses import replace
 from collections.abc import Sequence
 
 from .raw import RawCharData
+from .hits import BATTLE_TYPES, HitGroup, load_ability_profiles
 from .buffs import (
     ParsedBuff,
+    EnemyDebuff,
+    enemy_mods,
     bundle_from,
     segment_mult,
-    resonance_effects,
+    skill_levels,
     bundle_for_segment,
     scan_character_buffs,
     segment_mult_override,
@@ -23,8 +26,10 @@ from .models import (
     EnemyProfile,
     AbilityDamage,
     DamageContext,
+    DamageEstimate,
     DamageScenario,
     CharacterDamage,
+    BattleConditions,
 )
 from .formula import (
     compute_segment,
@@ -44,108 +49,13 @@ from .constants import (
     PROP_DMG_GENERAL,
     element_dmg_prop,
 )
-from ..sdk.tajiduo_model import CharacterDetail
+from .mechanics import panel_effect, situational_damage
+from ..sdk.tajiduo_model import CharElement, CharacterDetail
 from ..resource.RESOURCE_PATH import STATIC_RESOURCE_PATH
 
 _CHAR_DATA_PATH = STATIC_RESOURCE_PATH / "data" / "char"
 
-# 战斗技能展示顺序：普攻 → 战技 → 终结技 → 援护技
-_TYPE_ORDER = {"melee": 0, "skill": 1, "ultraskill": 2, "qte": 3}
-# 倍率名里含这些词的是治疗 / 护盾，不挂攻击伤害，排除出直伤
-_NON_DAMAGE_KEYWORDS = ("治疗", "护盾", "回复", "恢复")
-# 倍率模板里的占位项：{idx} 后可带 % 与 *倍数
-_TERM_RE = re.compile(r"\{(\d+)\}(%?)(?:\*(\d+))?")
-_LITERAL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(%?)\s*$")
 _PANEL_VALUE_RE = re.compile(r"^-?\d+(?:\.\d+)?%?$")
-
-
-@dataclass(frozen=True, slots=True)
-class _AbilityStat:
-    name: str
-    value_name: str
-    values: tuple[tuple[float, ...], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _AbilityProfile:
-    ability_id: str
-    type: str
-    type_name: str
-    name: str
-    damage_stats: tuple[_AbilityStat, ...]
-
-
-def _is_damage_stat(name: str, value_name: str) -> bool:
-    if "%" not in value_name or "倍率" not in name:
-        return False
-    return not any(keyword in name for keyword in _NON_DAMAGE_KEYWORDS)
-
-
-@lru_cache(maxsize=64)
-def load_ability_profiles(char_id: str) -> dict[str, _AbilityProfile]:
-    """读 resource/data/char/<id>.json 的 abilities，按小写技能 id 建表（与面板 skill.id 对齐）。"""
-    path = _CHAR_DATA_PATH / f"{char_id}.json"
-    if not path.exists():
-        return {}
-    raw = RawCharData.model_validate_json(path.read_text(encoding="utf-8"))
-    profiles: dict[str, _AbilityProfile] = {}
-    for ability in raw.abilities:
-        damage_stats = tuple(
-            _AbilityStat(
-                name=stat.name,
-                value_name=stat.value_name,
-                values=tuple(tuple(arr) for arr in stat.values),
-            )
-            for stat in ability.stats
-            # 无等级曲线的字面量强化系数不是直伤段。
-            if _is_damage_stat(stat.name, stat.value_name) and stat.values
-        )
-        profiles[ability.id.lower()] = _AbilityProfile(
-            ability_id=ability.id,
-            type=ability.type,
-            type_name=ability.type_name,
-            name=ability.name,
-            damage_stats=damage_stats,
-        )
-    return profiles
-
-
-def _eval_template(stat: _AbilityStat, level_idx: int) -> tuple[float, float, ScaleStat]:
-    """把倍率模板在指定技能等级下求值，返回 (合计%, 合计固定值, 挂靠属性)。"""
-    scale = ScaleStat.ATK
-    text = stat.value_name
-    if "防御力" in text:
-        scale = ScaleStat.DEF
-        text = text.replace("防御力", "")
-    elif "生命上限" in text or "生命值" in text:
-        scale = ScaleStat.HP
-        text = text.replace("生命上限", "").replace("生命值", "")
-    text = text.replace("每段", "")
-
-    pct = 0.0
-    flat = 0.0
-    terms = list(_TERM_RE.finditer(text))
-    for term in terms:
-        idx = int(term.group(1))
-        if idx >= len(stat.values):
-            continue
-        arr = stat.values[idx]
-        if not arr:
-            continue
-        value = arr[min(level_idx, len(arr) - 1)] * int(term.group(3) or 1)
-        if term.group(2) == "%":
-            pct += value
-        else:
-            flat += value
-    if not terms:
-        literal = _LITERAL_RE.match(text)
-        if literal is not None:
-            value = float(literal.group(1))
-            if literal.group(2) == "%":
-                pct += value
-            else:
-                flat += value
-    return pct, flat, scale
 
 
 _SCALE_RESOURCE_STAT = {
@@ -228,13 +138,17 @@ def _base_scale(
     return max(minimum, implied)
 
 
-def parse_panel(character: CharacterDetail) -> PanelStats:
-    """从真实面板 properties 解出最终战斗属性。元素增伤取角色自身元素那一条。"""
+def parse_panel(character: CharacterDetail, panel_buffs: Sequence[ParsedBuff] | None = None) -> PanelStats:
+    """角色属性和心灵伤害分别读取面板对应增伤。"""
     props = {prop.id: prop.value for prop in character.properties}
     atk_value = _parse_value(props[PROP_ATK])
     def_value = _parse_value(props[PROP_DEF])
     hpmax_value = _parse_value(props[PROP_HPMAX])
-    panel_buffs = scan_character_buffs(character).self_buffs
+    if panel_buffs is None:
+        panel_buffs = scan_character_buffs(character).self_buffs
+    psychic_dmg = None
+    if "damageuppsychically" in props and _PANEL_VALUE_RE.fullmatch(props["damageuppsychically"].strip()):
+        psychic_dmg = _parse_value(props["damageuppsychically"])
     return PanelStats(
         level=character.alev,
         atk=atk_value,
@@ -244,6 +158,7 @@ def parse_panel(character: CharacterDetail) -> PanelStats:
         crit_dmg=_parse_value(props[PROP_CRIT_DMG]),
         general_dmg=_parse_value(props[PROP_DMG_GENERAL]),
         element_dmg=_parse_value(props[element_dmg_prop(character.element_type)]),
+        psychic_dmg=psychic_dmg,
         base_atk=_base_scale(character, ScaleStat.ATK, atk_value, panel_buffs),
         base_defense=_base_scale(character, ScaleStat.DEF, def_value, panel_buffs),
         base_hpmax=_base_scale(character, ScaleStat.HP, hpmax_value, panel_buffs),
@@ -312,44 +227,11 @@ def _segment_bundle(
     )
 
 
-# 共鸣技能升级既可点名技能类型，也可只写技能名。
-_TYPE_KEYWORD: dict[str, str] = {
-    "melee": "普通攻击",
-    "skill": "变轨技能",
-    "ultraskill": "极轨终结",
-    "qte": "援护技",
-}
-_SKILL_LEVEL_UP_RE = re.compile(r"技能等级提升\s*(\d+)\s*级")
-
-
-def _norm_skill_text(text: str) -> str:
-    """去标签 + 去括号/空白，消除文案与 ability.name 间的标点差异（『』vs「」、奥义· X 的空格）。"""
-    return re.sub(r"[「」『』【】《》\s]", "", re.sub(r"<[^>]+>", "", text))
-
-
-def _resonance_skill_bonus(character: CharacterDetail, profiles: dict[str, _AbilityProfile]) -> dict[str, int]:
-    """共鸣1「技能等级提升N级」对各技能类型(ability.type)的等级加成。
-
-    面板 skill.level 是玩家投入的技能等级，不含共鸣的隐藏 +N（实测觉6 角色面板各技能仍显示
-    投入等级），结算倍率时必须补回，否则觉≥3 角色被低估。觉醒未达 awaken_num 的共鸣不计。
-    """
-    bonus: dict[str, int] = {}
-    for desc, awaken_num in resonance_effects(character.id):
-        if character.awaken_lev < awaken_num:
-            continue
-        clean = re.sub(r"<[^>]+>", "", desc)
-        match = _SKILL_LEVEL_UP_RE.search(clean)
-        if match is None:
-            continue
-        levels = int(match.group(1))
-        norm_desc = _norm_skill_text(desc)
-        for profile in profiles.values():
-            keyword = _TYPE_KEYWORD.get(profile.type)
-            if keyword is None:
-                continue
-            if keyword in norm_desc or (profile.name and _norm_skill_text(profile.name) in norm_desc):
-                bonus[profile.type] = max(bonus.get(profile.type, 0), levels)
-    return bonus
+def _apply_debuffs(
+    enemy: EnemyProfile, debuffs: Sequence[EnemyDebuff], scenario: DamageScenario, element: str
+) -> EnemyProfile:
+    defense, resist = enemy_mods(debuffs, scenario, element)
+    return replace(enemy, def_reduction=enemy.def_reduction + defense, res_reduction=enemy.res_reduction + resist)
 
 
 def build_character_damage(
@@ -358,60 +240,106 @@ def build_character_damage(
     bundle: BuffBundle = NEUTRAL_BUNDLE,
     scoped_buffs: Sequence[ParsedBuff] = (),
     scenario: DamageScenario = DamageScenario.FULL_TRIGGER,
+    *,
+    panel: PanelStats | None = None,
+    psychic_bundle: BuffBundle | None = None,
+    enemy_debuffs: Sequence[EnemyDebuff] = (),
 ) -> CharacterDamage:
-    """单角色完整伤害结算：真实面板 × 真实倍率表 × 乘区公式。
-
-    scoped_buffs 为带 scope 的来源限定增益（如「极轨终结」造成的伤害+X%）：逐段按 ability.type/name
-    匹配后只折给对应段，不平摊到全部段。默认空 = 仅全局 bundle（行为与旧版完全一致）。
-    """
-    panel = parse_panel(character)
+    """按说明技能取等级，按伤害效果取来源、属性、倍率和命中次数。"""
+    if panel is None:
+        panel = parse_panel(character)
     profiles = load_ability_profiles(character.id)
     element = character.element_type.label
-    skill_bonus = _resonance_skill_bonus(character, profiles)
+    levels = skill_levels(character, profiles)
+    primary_enemy = _apply_debuffs(enemy, enemy_debuffs, scenario, element)
+    inputs = {element: (panel, primary_enemy, bundle)}
+    if panel.psychic_dmg is not None:
+        inputs["心灵"] = (
+            replace(panel, element_dmg=panel.psychic_dmg),
+            _apply_debuffs(enemy, enemy_debuffs, scenario, "心灵"),
+            psychic_bundle if psychic_bundle is not None else bundle,
+        )
 
     abilities: list[AbilityDamage] = []
+    missing: list[str] = []
+    entries: list[tuple[AbilityDamage, tuple[HitGroup, ...]]] = []
     for skill in character.skills:
         if skill.type == "Passive" or not skill.id:
             continue
-        profile = profiles.get(skill.id.lower())
-        if profile is None or not profile.damage_stats:
+        key = skill.id.lower()
+        if key not in profiles:
+            missing.append(key)
             continue
-        level_idx = max(0, skill.level - 1) + skill_bonus.get(profile.type, 0)
-        segments_list = []
-        for stat in profile.damage_stats:
-            pct, flat, scale = _eval_template(stat, level_idx)
-            if not (pct or flat):
+        profile = profiles[key]
+        ability = AbilityDamage(
+            ability_id=profile.ability_id,
+            type=profile.type,
+            type_name=profile.type_name,
+            name=profile.name or skill.name,
+            level=levels[key],
+            segments=(),
+        )
+        entries.append((ability, profile.damage_stats))
+    if any(b.hit is not None and b.hit.parent == "equipment" for b in scoped_buffs):
+        equipment = AbilityDamage(
+            ability_id="equipment", type="equipment", type_name="武器", name=character.fork.name, level=1, segments=()
+        )
+        entries.append((equipment, ()))
+        for prop in character.properties:
+            if (
+                prop.id == element_dmg_prop(CharElement.CHAOS)
+                and "暗" not in inputs
+                and _PANEL_VALUE_RE.fullmatch(prop.value.strip())
+            ):
+                inputs["暗"] = (
+                    replace(panel, element_dmg=_parse_value(prop.value)),
+                    _apply_debuffs(enemy, enemy_debuffs, scenario, "暗"),
+                    bundle_from(scoped_buffs, "暗", scenario),
+                )
+    for ability, stats in entries:
+        key = ability.ability_id.lower()
+        level = ability.level
+        segments = []
+        groups = {group.name: (group, 1.0, level) for group in stats}
+        for buff in scoped_buffs:
+            hit = buff.hit
+            if hit is None or hit.parent != key:
                 continue
-            override = segment_mult_override(scoped_buffs, stat.name, scenario)
-            if override is not None:
-                pct = override
-            pct *= 1.0 + segment_mult(scoped_buffs, stat.name, scenario)
-            seg_bundle = _segment_bundle(bundle, scoped_buffs, element, profile.type, profile.name, stat.name, scenario)
-            segments_list.append(
+            if hit.replaces and hit.group.name not in groups:
+                missing.append(key)
+                continue
+            active = not buff.conditional or scenario is DamageScenario.FULL_TRIGGER
+            groups[hit.group.name] = (hit.group, buff.value if active else 0.0, hit.level)
+        for group, factor, curve_level in groups.values():
+            if group.element not in inputs or any(1 < len(effect.rates) < curve_level for effect in group.effects):
+                if key not in missing:
+                    missing.append(key)
+                continue
+            hit_panel, hit_enemy, global_buffs = inputs[group.element]
+            seg_bundle = _segment_bundle(
+                global_buffs, scoped_buffs, group.element, group.source_type, ability.name, group.name, scenario
+            )
+            segments.append(
                 compute_segment(
-                    name=stat.name, pct=pct, flat=flat, scale=scale, panel=panel, enemy=enemy, bundle=seg_bundle
+                    group=group,
+                    level=curve_level,
+                    multiplier=factor * (1.0 + segment_mult(scoped_buffs, group.name, scenario)),
+                    override_pct=segment_mult_override(scoped_buffs, group.name, scenario),
+                    panel=hit_panel,
+                    enemy=hit_enemy,
+                    bundle=seg_bundle,
                 )
             )
-        segments = tuple(segments_list)
-        if not segments:
-            continue
-        abilities.append(
-            AbilityDamage(
-                ability_id=profile.ability_id,
-                type=profile.type,
-                type_name=profile.type_name,
-                name=profile.name or skill.name,
-                level=skill.level + (skill_bonus[profile.type] if profile.type in skill_bonus else 0),
-                segments=segments,
-            )
-        )
+        if segments:
+            abilities.append(replace(ability, segments=tuple(segments)))
 
-    abilities.sort(key=lambda ability: _TYPE_ORDER.get(ability.type, 99))
+    abilities.sort(key=lambda ability: (*BATTLE_TYPES, "equipment").index(ability.type))
     return CharacterDamage(
         character_id=character.id,
         abilities=tuple(abilities),
-        context=_build_context(panel, enemy, bundle),
+        context=_build_context(panel, primary_enemy, bundle),
         scenario=scenario,
+        missing_skills=tuple(missing),
     )
 
 
@@ -420,12 +348,53 @@ def build_member_damage(
     enemy: EnemyProfile,
     member_buffs: Sequence[ParsedBuff],
     scenario: DamageScenario = DamageScenario.FULL_TRIGGER,
+    *,
+    panel: PanelStats | None = None,
+    enemy_debuffs: Sequence[EnemyDebuff] = (),
 ) -> tuple[CharacterDamage, BuffBundle]:
-    """成员伤害单一入口：从同一份 member_buffs 同时派生全局 bundle 与逐段来源限定增益，
-    杜绝「全局 bundle 与 scoped_buffs 来自不同列表」的静默错位。返回 (伤害, 全局 bundle)；
-    bundle 供环合暴伤区等复用。元素自取，调用方无需再传。"""
+    """从成员的效果列表分别聚合本属性、心灵和限定来源增益。"""
     bundle = bundle_from(member_buffs, character.element_type.label, scenario)
-    return build_character_damage(character, enemy, bundle, scoped_buffs=member_buffs, scenario=scenario), bundle
+    damage = build_character_damage(
+        character,
+        enemy,
+        bundle,
+        member_buffs,
+        scenario,
+        panel=panel,
+        psychic_bundle=bundle_from(member_buffs, "心灵", scenario),
+        enemy_debuffs=enemy_debuffs,
+    )
+    return damage, bundle
+
+
+def estimate_character_damage(
+    character: CharacterDetail, enemy: EnemyProfile, *, conditions: BattleConditions = BattleConditions()
+) -> DamageEstimate | None:
+    """卡片和审计共用同一份面板、增益扫描和两种场景。"""
+    if not has_damage_panel(character):
+        return None
+    scan = scan_character_buffs(character, conditions)
+    panel = parse_panel(character, scan.self_buffs)
+    owner_buffs = [panel_effect(buff, panel) for buff in (*scan.team_buffs, *scan.self_buffs) if buff.applies_to_owner]
+
+    def evaluate(scenario: DamageScenario) -> CharacterDamage:
+        return build_member_damage(
+            character, enemy, owner_buffs, scenario, panel=panel, enemy_debuffs=scan.enemy_debuffs
+        )[0]
+
+    baseline = evaluate(DamageScenario.BASELINE)
+    if not baseline.abilities:
+        return None
+    return DamageEstimate(
+        baseline=baseline,
+        full_trigger=evaluate(DamageScenario.FULL_TRIGGER),
+        conditional_effects=sum(buff.conditional for buff in owner_buffs)
+        + sum(debuff.conditional for debuff in scan.enemy_debuffs),
+        single_proc_effects=sum(buff.conditional and buff.stacked and buff.peak_value is None for buff in owner_buffs),
+        unparsed_effects=len(scan.unparsed),
+        orphan_effects=len(scan.orphans),
+        situational=situational_damage(owner_buffs, panel, conditions),
+    )
 
 
 def _parse_value(value: str) -> float:

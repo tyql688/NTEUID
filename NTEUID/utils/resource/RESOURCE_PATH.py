@@ -14,6 +14,8 @@ GACHA_PATH = MAIN_PATH / "gacha"
 # 角色资料
 RESOURCE_PATH = MAIN_PATH / "resource"
 STATIC_RESOURCE_PATH = Path(__file__).parents[2] / "resource"
+SKILL_HITS_FILE = "data/skill_hits.json"
+SKILL_HITS_PATH = STATIC_RESOURCE_PATH / SKILL_HITS_FILE
 CHAR_META_PATH = STATIC_RESOURCE_PATH / "char_meta.json"
 FORK_META_PATH = STATIC_RESOURCE_PATH / "fork_meta.json"
 HEART_PATH = STATIC_RESOURCE_PATH / "heart.json"

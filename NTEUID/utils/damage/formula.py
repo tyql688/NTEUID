@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from math import fsum
+
+from .hits import HitGroup
 from .models import (
+    HitDamage,
     ScaleStat,
     BuffBundle,
     PanelStats,
@@ -55,33 +59,51 @@ def effective_scale_value(panel: PanelStats, bundle: BuffBundle, scale: ScaleSta
 
 def compute_segment(
     *,
-    name: str,
-    pct: float,
-    flat: float,
-    scale: ScaleStat,
+    group: HitGroup,
+    level: int,
+    multiplier: float,
+    override_pct: float | None,
     panel: PanelStats,
     enemy: EnemyProfile,
     bundle: BuffBundle,
 ) -> SegmentDamage:
-    """按完整乘区公式结算单个倍率条目的非暴 / 暴击 / 期望伤害。"""
-    scale_value = effective_scale_value(panel, bundle, scale)
-    base = scale_value * pct / 100.0 + flat
+    """同一条目共用乘区，绝对倍率按各击原始倍率的占比分配。"""
+    rates = [
+        (effect.effect_id, effect.rates[0] if len(effect.rates) == 1 else effect.rates[level - 1])
+        for effect in group.effects
+        for _ in range(effect.repeat)
+    ]
+    if override_pct is not None:
+        multiplier *= override_pct / (100.0 * fsum(rate for _, rate in rates))
 
+    scale_value = effective_scale_value(panel, bundle, group.scale)
     dmg_bonus = damage_bonus_multiplier(panel, bundle)
     final_dmg = final_damage_multiplier(bundle)
     def_mult = defense_multiplier(panel.level, enemy, bundle.def_ignore)
     res_mult = resistance_multiplier(enemy, bundle.res_ignore)
-    expected_crit, full_crit = crit_multipliers(panel.crit_rate + bundle.crit_rate, panel.crit_dmg + bundle.crit_dmg)
-
-    non_crit = base * dmg_bonus * final_dmg * def_mult * res_mult
+    crit_rate = group.fixed_crit_rate if group.fixed_crit_rate is not None else panel.crit_rate + bundle.crit_rate
+    expected_crit, full_crit = crit_multipliers(crit_rate, panel.crit_dmg + bundle.crit_dmg)
+    unit = scale_value * dmg_bonus * final_dmg * def_mult * res_mult
+    hits = []
+    for effect_id, rate in rates:
+        adjusted_rate = rate * multiplier
+        non_crit = unit * adjusted_rate
+        hits.append(
+            HitDamage(
+                effect_id=effect_id,
+                pct=adjusted_rate * 100.0,
+                non_crit=non_crit,
+                crit=non_crit * full_crit,
+                expected=non_crit * expected_crit,
+            )
+        )
     return SegmentDamage(
-        name=name,
-        pct=pct,
-        scale=scale,
+        name=group.name,
+        source=group.source,
+        element=group.element,
+        scale=group.scale,
         scale_value=scale_value,
-        non_crit=non_crit,
-        crit=non_crit * full_crit,
-        expected=non_crit * expected_crit,
+        hits=tuple(hits),
         dmg_bonus_mult=dmg_bonus,
         final_dmg_mult=final_dmg,
         crit_expected_mult=expected_crit,

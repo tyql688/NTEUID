@@ -6,8 +6,10 @@ from dataclasses import replace, dataclass
 from collections.abc import Iterable, Sequence
 
 from .raw import RawAbility, RawCharData, RawForkData, RawAbilityStat
-from .models import BuffBundle, DamageScenario
+from .hits import BATTLE_TYPES, AbilityProfile, load_hit_index, stat_signature, load_ability_profiles
+from .models import BuffBundle, DamageScenario, BattleConditions
 from .scopes import extract_scope, scope_matches, extract_scope_at, is_orphan_damage
+from .mechanics import Mechanics, ParsedBuff as ParsedBuff, EnemyDebuff as EnemyDebuff
 from ..sdk.tajiduo_model import CharacterFork, CharacterDetail
 from ..resource.RESOURCE_PATH import STATIC_RESOURCE_PATH
 
@@ -159,7 +161,7 @@ _CRIT_DMG_RES = (
     re.compile(r"(\d+(?:\.\d+)?)%\s*的?暴击伤害(?:提升|提高|增加)"),
 )
 _CRIT_RATE_RES = (
-    re.compile(r"暴击率(?:将)?(?:提升|提高|增加)\s*(\d+(?:\.\d+)?)%"),
+    re.compile(r"暴击率(?:将)?(?:额外)?(?:提升|提高|增加)\s*(\d+(?:\.\d+)?)%"),
     re.compile(r"(?:提升|提高|增加)[^，。；]{0,10}?(\d+(?:\.\d+)?)%\s*的?暴击率"),
     re.compile(r"(\d+(?:\.\d+)?)%\s*的?暴击率(?:提升|提高|增加)"),
 )
@@ -173,8 +175,11 @@ _DMG_RES = (
     re.compile(r"(?:获得|提升|提高|增加)\s*(\d+(?:\.\d+)?)%\s*的?(?:通用)?(?:增伤|伤害)"),
     re.compile(r"(?:通用)?增伤\s*(\d+(?:\.\d+)?)%"),
 )
-# 元素限定增伤只施加给同元素角色。
-_ELEM_DMG_RE = re.compile(r"([光灵咒暗魂相])属性异能伤害(?:提升|提高|增加)(\d+(?:\.\d+)?)%")
+# 增伤按每击的伤害属性匹配。
+_ELEM_DMG_RE = re.compile(
+    r"(?:(?P<paired>[光灵咒暗魂相])属性(?:异能)?伤害[和与及])?"
+    r"(?P<element>[光灵咒暗魂相](?=属性)|心灵)(?:属性(?:异能)?)?伤害(?:提升|提高|增加)\s*(?P<value>\d+(?:\.\d+)?)%"
+)
 _VALUE_ELEM_DMG_RE = re.compile(r"(\d+(?:\.\d+)?)%\s*([光灵咒暗魂相](?:[和与、][光灵咒暗魂相])*)属性(?:异能)?增伤")
 _FINAL_DMG_RE = re.compile(r"(?:造成的?最终伤害|最终伤害)(?:额外)?(?:提升|提高|增加)\s*(\d+(?:\.\d+)?)%")
 _FINAL_SOURCE_RE = re.compile(r"[「『]([^」』]+)[」』][^，。；]{0,16}?最终伤害")
@@ -221,8 +226,11 @@ _UNMODELED_BUFF_RES = (
     re.compile(r"技能期间自身防御力(?:提升|提高)(?:，|$)"),
     re.compile(r"(?:伤害值|倾陷值)[^，。；]{0,16}(?:提升|提高)(?:，|$)"),
 )
-_STRUCTURED_GAP_NAME_RE = re.compile(r"(?:暴击伤害提升|伤害(?:值)?提升(?:至)?|伤害增伤|额外伤害值)$")
+_STRUCTURED_GAP_NAME_RE = re.compile(
+    r"(?:暴击伤害提升|伤害(?:值)?提升(?:至)?|伤害增伤|额外伤害值|倍率提升)$|每[层点].*倍率"
+)
 _UNMODELED_DAMAGE_RES = (
+    re.compile(r"额外造成\d+次\d+(?:\.\d+)?%角色攻击力的"),
     re.compile(r"额外造成(?:一|1)次[^。；]{0,80}技能等级下的倍率为\{\d+\}%"),
     re.compile(r"协助攻击\d+次造成[^，。；]{0,60}\d+(?:\.\d+)?%\s*\*?[^，。；]{0,20}攻击力的伤害"),
     re.compile(r"再造成一次相当于\d+(?:\.\d+)?%[「『][^」』]+[」』]的伤害"),
@@ -301,42 +309,15 @@ class _StatHit:
 
 
 @dataclass(frozen=True, slots=True)
-class ParsedBuff:
-    kind: str
-    value: float
-    source: str
-    text: str
-    element: str = ""
-    scope: str = ""
-    applies_to_owner: bool = True
-    is_team: bool = False
-    peak_value: float | None = None
-    conditional: bool = False
-    stacked: bool = False
-    stack_key: str = ""
-    effect_key: str = ""
-    replaces: bool = False
-    panel_included: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class EnemyDebuff:
-    kind: str  # def_reduction / res_reduction
-    value: float
-    source: str
-    text: str
-    peak_value: float | None = None
-    conditional: bool = False
-
-
-@dataclass(frozen=True, slots=True)
 class BuffScan:
     owner: str
     team_buffs: tuple[ParsedBuff, ...]
     self_buffs: tuple[ParsedBuff, ...]
     enemy_debuffs: tuple[EnemyDebuff, ...]
     unparsed: tuple[str, ...]
-    orphans: tuple[str, ...] = ()
+    orphans: tuple[str, ...]
+    notes: dict[str, str]
+    variables: dict[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -586,7 +567,9 @@ def _extract_stats(sentence: str) -> list[_StatHit]:
         occupied.append(match.span())
 
     for match in _ELEM_DMG_RE.finditer(sentence):
-        _append_stat(hits, seen, _stat_hit(sentence, match, "dmg_pct", float(match.group(2)) / 100.0, match.group(1)))
+        for element in (match.group("paired"), match.group("element")):
+            if element:
+                _append_stat(hits, seen, _stat_hit(sentence, match, "dmg_pct", float(match["value"]) / 100.0, element))
         occupied.append(match.span())
     for match in _VALUE_ELEM_DMG_RE.finditer(sentence):
         for element in re.findall(r"[光灵咒暗魂相]", match.group(2)):
@@ -774,10 +757,18 @@ def _stat_is_repeated_in_phases(ability: RawAbility, stat: RawAbilityStat, rende
 
 def _ability_stat_gap_texts(ability: RawAbility, level_index: int) -> list[str]:
     gaps: list[str] = []
+    index = load_hit_index()
+    key = ability.id.lower()
+    hits = index[key] if key in index and index[key].signature == stat_signature(ability) else None
     for stat in ability.stats:
         if _STRUCTURED_GAP_NAME_RE.search(stat.name) is None or not stat.values:
             continue
         rendered = _render_stat_value(stat, level_index)
+        if hits is not None and stat.name in hits.percent_figures:
+            rates = hits.figures[hits.percent_figures[stat.name]]
+            if len(rates) == 1 or level_index < len(rates):
+                rate = rates[0] if len(rates) == 1 else rates[level_index]
+                rendered = f"{rate * 100:g}%"
         if _stat_is_repeated_in_phases(ability, stat, rendered):
             continue
         gaps.append(f"[结构化技能数值] {ability.name}：{stat.name} {rendered}")
@@ -794,23 +785,23 @@ def _skill_stat_gap_texts(char_id: str) -> tuple[str, ...]:
     return tuple(
         text
         for ability in raw.abilities
-        if ability.type in {"melee", "skill", "ultraskill", "qte"}
+        if ability.type in BATTLE_TYPES
         for text in _ability_stat_gap_texts(ability, 0)
     )
 
 
 def _active_skill_stat_gap_texts(character: CharacterDetail) -> tuple[str, ...]:
-    """按实卡技能等级登记尚未可靠接入公式的结构化增益。"""
+    """按投入等级和共鸣等级读取已解锁的技能数值。"""
     path = _CHAR_DATA_PATH / f"{character.id}.json"
     if not path.exists():
         return ()
-    levels = {skill.id.lower(): max(skill.level - 1, 0) for skill in character.skills if skill.id}
+    levels = skill_levels(character, load_ability_profiles(character.id))
     raw = RawCharData.model_validate_json(path.read_text(encoding="utf-8"))
     return tuple(
         text
         for ability in raw.abilities
-        if ability.id.lower() in levels and ability.type in {"melee", "skill", "ultraskill", "qte"}
-        for text in _ability_stat_gap_texts(ability, levels[ability.id.lower()])
+        if ability.id.lower() in levels and ability.type in BATTLE_TYPES
+        for text in _ability_stat_gap_texts(ability, levels[ability.id.lower()] - 1)
     )
 
 
@@ -982,6 +973,17 @@ def _resolve_buff_relations(items: Sequence[ParsedBuff], stack_caps: dict[str, i
     return _dedup_buffs(resolved)
 
 
+_RES_ELEMENT = re.compile(r"(心灵|[光灵咒暗魂相]属性)(?:异能|伤害)?抗性")
+
+
+def _res_element(sentence: str, found: re.Match[str]) -> str:
+    clause = _clause_at(sentence, found.start(), found.end())
+    if "全属性抗性" in clause:
+        return ""
+    match = _RES_ELEMENT.search(sentence[max(0, found.start() - 5) : found.end()])
+    return match[1].removesuffix("属性") if match else ""
+
+
 def _scan_sentence(
     sentence: str,
     source: str,
@@ -992,8 +994,10 @@ def _scan_sentence(
     orphans: list[str],
     inherited_scope: str = "",
     inherited_conditional: bool = False,
+    damage_names: Sequence[str] | None = None,
+    linked_damage: bool = False,
 ) -> None:
-    unmodeled_damage = _is_unmodeled_damage(sentence)
+    unmodeled_damage = not linked_damage and _is_unmodeled_damage(sentence)
     unmodeled_buff = _is_unmodeled_buff(sentence)
     stats = _extract_stats(sentence)
     matched = False
@@ -1020,8 +1024,7 @@ def _scan_sentence(
         matched = True
 
     for pattern, kind in _ENEMY_RULES:
-        found = pattern.search(sentence)
-        if found is not None:
+        for found in pattern.finditer(sentence):
             value = _first_num(found) / 100.0
             enemy.append(
                 EnemyDebuff(
@@ -1029,12 +1032,12 @@ def _scan_sentence(
                     value=value,
                     source=source,
                     text=sentence,
+                    element=_res_element(sentence, found) if kind == "res_reduction" else "",
                     peak_value=_peak_value(sentence, found, value, _stack_key_at(sentence, found.end())),
                     conditional=is_conditional(sentence) or inherited_conditional,
                 )
             )
             matched = True
-            break
 
     for pattern, kind in _IGNORE_RULES:
         found = pattern.search(sentence)
@@ -1046,6 +1049,7 @@ def _scan_sentence(
                 source=source,
                 text=sentence,
                 scope=_ignore_scope(sentence, found.start(), found.end()),
+                element=_res_element(sentence, found) if kind == "res_ignore" else "",
                 applies_to_owner=applies_to_owner,
                 is_team=is_team,
                 peak_value=_peak_value(sentence, found, _first_num(found) / 100.0, ""),
@@ -1055,12 +1059,14 @@ def _scan_sentence(
             matched = True
             break
 
-    multiplier_buffs = [
-        replace(buff, conditional=buff.conditional or inherited_conditional)
-        for buff in _extract_multiplier_buffs(sentence, source)
-    ]
-    if multiplier_buffs:
-        self_buffs.extend(multiplier_buffs)
+    multiplier_set_covered = False
+    for buff in _extract_multiplier_buffs(sentence, source):
+        if damage_names is not None and not any(_multiplier_matches(buff, name) for name in damage_names):
+            unparsed.append(f"[{source}] {sentence.strip()}")
+            continue
+        self_buffs.append(replace(buff, conditional=buff.conditional or inherited_conditional))
+        if buff.kind == "mult_set" and "{" not in sentence:
+            multiplier_set_covered = True
         matched = True
 
     effect_set_buffs = [
@@ -1074,7 +1080,6 @@ def _scan_sentence(
     if unmodeled_damage:
         orphans.append(f"[{source}] {sentence.strip()}")
 
-    multiplier_set_covered = "{" not in sentence and any(buff.kind == "mult_set" for buff in multiplier_buffs)
     if matched and unmodeled_buff and not _effect_sets_cover(sentence, effect_set_buffs) and not multiplier_set_covered:
         unparsed.append(f"[{source}] {sentence.strip()}")
 
@@ -1089,7 +1094,7 @@ def _scan_sentence(
         unparsed.append(f"[{source}] {sentence.strip()}")
         return
 
-    if is_orphan_damage(sentence):
+    if not linked_damage and is_orphan_damage(sentence):
         orphans.append(f"[{source}] {sentence.strip()}")
         return
 
@@ -1104,13 +1109,55 @@ def _scan_sentence(
         unparsed.append(f"[{source}] {sentence.strip()}")
 
 
-def scan_character_buffs(character: CharacterDetail) -> BuffScan:
-    """扫描单角色：全队增益 / 自身条件增益 / 敌人减益。set des2 是自身常驻（已在面板），不重复计。"""
-    team: list[ParsedBuff] = []
-    self_buffs: list[ParsedBuff] = []
-    enemy: list[EnemyDebuff] = []
-    unparsed: list[str] = []
-    orphans: list[str] = []
+# 共鸣技能升级既可点名技能类型，也可只写技能名。
+_TYPE_KEYWORD: dict[str, str] = {
+    "melee": "普通攻击",
+    "skill": "变轨技能",
+    "ultraskill": "极轨终结",
+    "qte": "援护技",
+}
+_SKILL_LEVEL_UP_RE = re.compile(r"(?:技能)?等级(?:提升|提高)\s*(\d+)\s*级")
+
+
+def _norm_skill_text(text: str) -> str:
+    """去标签 + 去括号/空白，消除文案与 ability.name 间的标点差异（『』vs「」、奥义· X 的空格）。"""
+    return re.sub(r"[「」『』【】《》\s]", "", re.sub(r"<[^>]+>", "", text))
+
+
+def _resonance_skill_bonus(character: CharacterDetail, profiles: dict[str, AbilityProfile]) -> dict[str, int]:
+    """共鸣1「技能等级提升N级」对各技能类型(ability.type)的等级加成。
+
+    面板 skill.level 是玩家投入的技能等级，不含共鸣的隐藏 +N（实测觉6 角色面板各技能仍显示
+    投入等级），结算倍率时必须补回，否则觉≥3 角色被低估。觉醒未达 awaken_num 的共鸣不计。
+    """
+    bonus: dict[str, int] = {}
+    for desc, awaken_num in resonance_effects(character.id):
+        if character.awaken_lev < awaken_num:
+            continue
+        clean = re.sub(r"<[^>]+>", "", desc)
+        match = _SKILL_LEVEL_UP_RE.search(clean)
+        if match is None:
+            continue
+        levels = int(match.group(1))
+        norm_desc = _norm_skill_text(clean[: match.start()])
+        for profile in profiles.values():
+            keyword = _TYPE_KEYWORD[profile.type]
+            if keyword in norm_desc or (profile.name and _norm_skill_text(profile.name) in norm_desc):
+                if profile.type not in bonus or levels > bonus[profile.type]:
+                    bonus[profile.type] = levels
+    return bonus
+
+
+def skill_levels(character: CharacterDetail, profiles: dict[str, AbilityProfile]) -> dict[str, int]:
+    bonus = _resonance_skill_bonus(character, profiles)
+    return {
+        key: max(1, skill.level) + (bonus[profiles[key].type] if profiles[key].type in bonus else 0)
+        for skill in character.skills
+        if skill.type != "Passive" and (key := skill.id.lower()) in profiles
+    }
+
+
+def character_sources(character: CharacterDetail) -> list[tuple[str, str]]:
     # 觉醒按 Effect 编号选取；共鸣按觉醒等级解锁。
     awaken_lev = character.awaken_lev
     sources: list[tuple[str, str]] = [
@@ -1122,10 +1169,48 @@ def scan_character_buffs(character: CharacterDetail) -> BuffScan:
         *[("技能", text) for text in _active_skill_texts(character)],
         *[("技能数值", text) for text in _active_skill_stat_gap_texts(character)],
     ]
+    return sources
+
+
+def scan_character_buffs(character: CharacterDetail, conditions: BattleConditions = BattleConditions()) -> BuffScan:
+    return scan_sources(character.id, character_sources(character), character=character, conditions=conditions)
+
+
+def scan_sources(
+    char_id: str,
+    sources: Sequence[tuple[str, str]],
+    *,
+    character: CharacterDetail | None = None,
+    conditions: BattleConditions = BattleConditions(),
+) -> BuffScan:
+    """实卡按已解锁等级读取曲线，资源审计统一取第一级。"""
+    team: list[ParsedBuff] = []
+    self_buffs: list[ParsedBuff] = []
+    enemy: list[EnemyDebuff] = []
+    unparsed: list[str] = []
+    orphans: list[str] = []
+    notes: dict[str, str] = {}
+    variables: dict[str, str] = {}
+    profiles = load_ability_profiles(char_id)
+    levels = skill_levels(character, profiles) if character is not None else dict.fromkeys(profiles, 1)
+    owner = character.name if character is not None else char_id
+    rules = Mechanics(char_id, profiles, levels, sources, conditions)
     for source, raw_text in sources:
         if not raw_text:
             continue
         for unit in source_sentences(raw_text):
+            result = rules.resolve(source, unit.text)
+            if result is not None:
+                label = f"[{source}] {unit.text.strip()}"
+                if result.note:
+                    notes[label] = result.note
+                if result.variable:
+                    variables[label] = result.variable
+                for item in result.buffs:
+                    (team if item.is_team else self_buffs).append(item)
+                enemy.extend(result.enemy)
+                if not result.keep_stats:
+                    continue
             _scan_sentence(
                 unit.text,
                 source,
@@ -1134,19 +1219,23 @@ def scan_character_buffs(character: CharacterDetail) -> BuffScan:
                 enemy,
                 unparsed,
                 orphans,
+                linked_damage=result is not None,
                 inherited_scope=unit.inherited_scope,
                 inherited_conditional=unit.inherited_conditional,
+                damage_names=rules.names,
             )
-    stack_caps = dict(_resource_stack_caps(character.id))
+    stack_caps = dict(_resource_stack_caps(char_id))
     for key, count in _named_stack_caps(sources).items():
         stack_caps[key] = max(stack_caps[key], count) if key in stack_caps else count
     return BuffScan(
-        owner=character.name,
+        owner=owner,
         team_buffs=tuple(_resolve_buff_relations(team, stack_caps)),
         self_buffs=tuple(_resolve_buff_relations(self_buffs, stack_caps)),
         enemy_debuffs=tuple(_dedup_debuffs(enemy)),
         unparsed=tuple(dict.fromkeys(unparsed)),
         orphans=tuple(dict.fromkeys(orphans)),
+        notes=notes,
+        variables=variables,
     )
 
 
@@ -1179,7 +1268,7 @@ def _dedup_buffs(items: Iterable[ParsedBuff]) -> list[ParsedBuff]:
 
 def _dedup_debuffs(items: Iterable[EnemyDebuff]) -> list[EnemyDebuff]:
     """同一敌人减益只留一份。"""
-    seen: set[tuple[str, float, str, str, float | None, bool]] = set()
+    seen: set[tuple[str, float, str, str, str, float | None, bool]] = set()
     out: list[EnemyDebuff] = []
     for item in items:
         key = (
@@ -1187,6 +1276,7 @@ def _dedup_debuffs(items: Iterable[EnemyDebuff]) -> list[EnemyDebuff]:
             round(item.value, 4),
             item.source,
             item.text,
+            item.element,
             round(item.peak_value, 4) if item.peak_value is not None else None,
             item.conditional,
         )
@@ -1240,12 +1330,11 @@ def bundle_from(
     element: str = "",
     scenario: DamageScenario = DamageScenario.FULL_TRIGGER,
 ) -> BuffBundle:
-    """汇总**全局**增益成 BuffBundle（scope 非空的来源限定增益不计入，避免平摊到所有段=超算）。
-    元素限定增伤（buff.element 非空）只在与成员 element 同元素时计入。来源限定增益由
-    bundle_for_segment 在逐段结算时按 ability.type/name 单独折算。"""
+    """按伤害属性汇总全局增益。限定来源的增益由 bundle_for_segment 单独匹配。"""
+
+    selected = [buff for buff in buffs if not buff.scope and (not buff.element or buff.element == element)]
 
     def total(kind: str) -> float:
-        selected = [buff for buff in buffs if not buff.scope and (not buff.element or buff.element == element)]
         return _aggregate_buffs(selected, kind, scenario)
 
     return BuffBundle(
@@ -1274,14 +1363,15 @@ def bundle_for_segment(
     攻击/防御/生命增益恒为全局；限定段的增伤、暴击与穿透在这里折算。
     """
 
+    selected = [
+        buff
+        for buff in buffs
+        if buff.scope
+        and scope_matches(buff.scope, ability_type, ability_name, segment_name)
+        and (not buff.element or buff.element == element)
+    ]
+
     def total(kind: str) -> float:
-        selected = [
-            buff
-            for buff in buffs
-            if buff.scope
-            and scope_matches(buff.scope, ability_type, ability_name, segment_name)
-            and (not buff.element or buff.element == element)
-        ]
         return _aggregate_buffs(selected, kind, scenario)
 
     return BuffBundle(
@@ -1295,6 +1385,12 @@ def bundle_for_segment(
 
 
 def _multiplier_matches(buff: ParsedBuff, segment_name: str) -> bool:
+    if buff.scope.startswith(("segment:", "exact:")):
+        return scope_matches(buff.scope, "", "", segment_name)
+    if segment_name.startswith("恶意·"):
+        return False
+    if "每层" in buff.text and "每层" not in segment_name:
+        return False
     scopes = buff.scope.split("|") if buff.scope else []
     core_hit = any(scope in segment_name for scope in scopes)
     desc_hit = len(segment_name) > len("伤害倍率") and segment_name in buff.text
@@ -1332,6 +1428,7 @@ def segment_mult_override(
 def enemy_mods(
     debuffs: Sequence[EnemyDebuff],
     scenario: DamageScenario = DamageScenario.FULL_TRIGGER,
+    element: str = "",
 ) -> tuple[float, float]:
     """聚合敌人减防 / 减抗，返回 (减防, 减抗)。减防封顶 0.9 防止防御区失真。"""
 
@@ -1342,5 +1439,9 @@ def enemy_mods(
 
     active = [debuff for debuff in debuffs if scenario is DamageScenario.FULL_TRIGGER or not debuff.conditional]
     def_reduction = min(0.9, sum(value(debuff) for debuff in active if debuff.kind == "def_reduction"))
-    res_reduction = sum(value(debuff) for debuff in active if debuff.kind == "res_reduction")
+    res_reduction = sum(
+        value(debuff)
+        for debuff in active
+        if debuff.kind == "res_reduction" and (not debuff.element or debuff.element == element)
+    )
     return def_reduction, res_reduction

@@ -61,6 +61,7 @@
 
 - [Wuyi 无疑](https://github.com/KimigaiiWuyi)
 - [gsuid_core](https://github.com/Genshin-bots/gsuid_core)
+- [NTE DPS Toolkit](https://github.com/NTE-tools/nte-dps-toolkit) 提供了逐击战报格式、伤害效果和技能归属的参考。
 
 ## 丨攻略组
 

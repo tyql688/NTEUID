@@ -4,7 +4,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps, ImageDraw
 
-from gsuid_core.logger import logger
+from gsuid_core.pool import to_thread
 from gsuid_core.utils.image.convert import convert_img
 
 from .heartlike import heart_level
@@ -20,7 +20,6 @@ from ..utils.image import (
 )
 from ..scoring.contract import Scorer, ScoreResult, EquipmentView, HighlightPalette
 from ..scoring.registry import get_scorer, grade_badge
-from ..utils.damage.buffs import enemy_mods, scan_character_buffs
 from ..utils.resource.cdn import (
     get_weapon_img,
     get_char_skill_img,
@@ -30,9 +29,9 @@ from ..utils.resource.cdn import (
     get_char_city_skill_img,
     get_char_suit_drive_img,
 )
-from ..utils.damage.models import ScaleStat, DamageEstimate, DamageScenario
+from ..utils.damage.models import ScaleStat, DamageEstimate
 from ..nte_config.nte_config import NTEConfig
-from ..utils.damage.profiles import has_damage_panel, build_member_damage
+from ..utils.damage.profiles import estimate_character_damage
 from ..utils.damage.settings import base_enemy
 from ..utils.fonts.nte_fonts import nte_font_origin
 from ..utils.sdk.tajiduo_model import (
@@ -344,51 +343,15 @@ async def _draw_drive(
             cursor += 49
 
 
+@to_thread
 def _compute_damage(character: CharacterDetail) -> DamageEstimate | None:
-    """分别计算静态面板基线与全条件假设，动态边界不再混成单一结果。"""
-    if not has_damage_panel(character):
-        logger.debug(f"[NTE伤害] 跳过不完整面板 char={character.id}")
-        return None
-    scan = scan_character_buffs(character)
-    owner_buffs = [buff for buff in (*scan.team_buffs, *scan.self_buffs) if buff.applies_to_owner]
     enemy_level = max(1, int(NTEConfig.get_config("NTEDamageEnemyLevel").data))
     enemy_resist = max(-1.0, min(1.0, float(NTEConfig.get_config("NTEDamageEnemyResistance").data) / 100.0))
-
-    base_def, base_res = enemy_mods(scan.enemy_debuffs, DamageScenario.BASELINE)
-    baseline_enemy = base_enemy(
-        level=enemy_level,
-        resist=enemy_resist,
-        def_reduction=base_def,
-        res_reduction=base_res,
-    )
-    baseline, _ = build_member_damage(character, baseline_enemy, owner_buffs, DamageScenario.BASELINE)
-
-    full_def, full_res = enemy_mods(scan.enemy_debuffs, DamageScenario.FULL_TRIGGER)
-    full_enemy = base_enemy(
-        level=enemy_level,
-        resist=enemy_resist,
-        def_reduction=full_def,
-        res_reduction=full_res,
-    )
-    full_trigger, _ = build_member_damage(character, full_enemy, owner_buffs, DamageScenario.FULL_TRIGGER)
-    if not baseline.abilities:
-        return None
-    conditional_effects = sum(buff.conditional for buff in owner_buffs) + sum(
-        debuff.conditional for debuff in scan.enemy_debuffs
-    )
-    single_proc_effects = sum(buff.conditional and buff.stacked and buff.peak_value is None for buff in owner_buffs)
-    return DamageEstimate(
-        baseline=baseline,
-        full_trigger=full_trigger,
-        conditional_effects=conditional_effects,
-        single_proc_effects=single_proc_effects,
-        unparsed_effects=len(scan.unparsed),
-        orphan_effects=len(scan.orphans),
-    )
+    return estimate_character_damage(character, base_enemy(level=enemy_level, resist=enemy_resist))
 
 
 def _damage_section_height(damage: DamageEstimate) -> int:
-    height = 76 + 88 + 40 + GAP + 36
+    height = 76 + 88 + 40 + GAP + 36 + 36 * len(damage.situational)
     for ability in damage.baseline.abilities:
         height += 54 + len(ability.segments) * 40 + 12
     return height
@@ -445,11 +408,11 @@ def _draw_damage(
     full_ctx = full_trigger.context
     cells = (
         ("攻击结算", _format_damage_range(base_ctx.effective_atk, full_ctx.effective_atk)),
-        ("全局增伤", _format_multiplier_range(base_ctx.dmg_bonus_mult, full_ctx.dmg_bonus_mult)),
+        ("本属性增伤", _format_multiplier_range(base_ctx.dmg_bonus_mult, full_ctx.dmg_bonus_mult)),
         ("全局最终", _format_multiplier_range(base_ctx.final_dmg_mult, full_ctx.final_dmg_mult)),
-        ("全局暴击", _format_multiplier_range(base_ctx.crit_expected_mult, full_ctx.crit_expected_mult)),
+        ("常规暴击", _format_multiplier_range(base_ctx.crit_expected_mult, full_ctx.crit_expected_mult)),
         ("防御区", _format_multiplier_range(base_ctx.def_mult, full_ctx.def_mult)),
-        ("抗性区", _format_multiplier_range(base_ctx.res_mult, full_ctx.res_mult)),
+        ("本属性抗性", _format_multiplier_range(base_ctx.res_mult, full_ctx.res_mult)),
     )
     cell_w = (x1 - x0) // len(cells)
     for index, (label, value) in enumerate(cells):
@@ -457,16 +420,29 @@ def _draw_damage(
         draw.text((cx, y + 30), label, font=nte_font_origin(22), fill=COLOR_SUBTEXT, anchor="mm")
         draw.text((cx, y + 60), value, font=nte_font_origin(24), fill=COLOR_WHITE, anchor="mm")
 
-    note = "基线→条件态：条件同时成立；明示层数取上限，未知按1层"
+    note = "条件态按各招式分别触发，已知层数取上限。多击已合计，追击和持续伤害按单次计。"
+    if baseline.character_id == "1090":
+        note += "终结按强信号计。"
+    if baseline.character_id == "1071":
+        note += "延滞按 5 秒计。"
+    if baseline.character_id == "1072":
+        note += "额外小贞按 1 个计。"
     draw.text((x0 + 20, y + 106), note, font=nte_font_origin(19), fill=COLOR_SUBTEXT, anchor="lm")
-    gaps = f"仅自身直伤/不含环合与逐跳取整 · 条件效果 {damage.conditional_effects} · 未解析 {damage.unparsed_effects}"
+    gaps = f"仅自身估算 · 不逐击取整 · 条件效果 {damage.conditional_effects} · 未解析 {damage.unparsed_effects}"
     gaps += f" · 未计直伤 {damage.orphan_effects}"
+    if baseline.missing_skills:
+        gaps += f" · 数据不全 {len(baseline.missing_skills)} 技能"
     if damage.single_proc_effects:
         gaps += f" · 单次层数假设 {damage.single_proc_effects}"
     draw.text((x1 - 20, y + 130), gaps, font=nte_font_origin(19), fill=COLOR_SUBTEXT, anchor="rm")
 
     y += 88 + 40 + GAP
-    draw.text((52, y + 18), "技能 / 倍率", font=nte_font_origin(22), fill=COLOR_SUBTEXT, anchor="lm")
+    for row in damage.situational:
+        draw.text((52, y + 18), row.name, font=nte_font_origin(21), fill=COLOR_WHITE, anchor="lm")
+        value = row.formula if row.amount is None else f"{row.formula}   {row.amount:,.0f}"
+        draw.text((col_crit, y + 18), value, font=nte_font_origin(21), fill=COLOR_SUBTEXT, anchor="rm")
+        y += 36
+    draw.text((52, y + 18), "技能 / 合计倍率", font=nte_font_origin(22), fill=COLOR_SUBTEXT, anchor="lm")
     draw.text((col_exp, y + 18), "期望 基线→条件", font=nte_font_origin(20), fill=COLOR_SUBTEXT, anchor="rm")
     draw.text((col_crit, y + 18), "暴击 基线→条件", font=nte_font_origin(20), fill=COLOR_SUBTEXT, anchor="rm")
     y += 36
@@ -482,7 +458,9 @@ def _draw_damage(
         )
         draw.text(
             (x1 - 20, y + 24),
-            f"Lv{base_ability.level} · {len(base_ability.segments)} 个倍率条目",
+            "每次触发"
+            if base_ability.type == "equipment"
+            else f"Lv{base_ability.level} · {len(base_ability.segments)} 个伤害条目",
             font=nte_font_origin(22),
             fill=COLOR_WHITE,
             anchor="rm",
@@ -490,11 +468,22 @@ def _draw_damage(
         y += 54
         for base_seg, full_seg in zip(base_ability.segments, full_ability.segments, strict=True):
             suffix = "" if base_seg.scale is ScaleStat.ATK else f"·{base_seg.scale.label}"
-            draw.text((52, y + 20), f"{base_seg.name}{suffix}", font=nte_font_origin(24), fill=COLOR_WHITE, anchor="lm")
+            if base_seg.element == "心灵":
+                suffix += "·心灵"
+            if len(base_seg.hits) > 1:
+                suffix += f"·{len(base_seg.hits)}击"
+            pct = _format_pct_range(base_seg.pct, full_seg.pct)
+            name_font, pct_font = nte_font_origin(23), nte_font_origin(22)
+            width = col_pct - 68 - round(draw.textlength(pct, font=pct_font) + draw.textlength(suffix, font=name_font))
+            label = base_seg.name.partition("及获得")[0].replace("（心灵）", "")
+            if "对群" in label or "对单" in label:
+                label = label.removeprefix(f"「{base_ability.name}」")
+            name = _fit_text(draw, label, width, name_font)
+            draw.text((52, y + 20), f"{name}{suffix}", font=name_font, fill=COLOR_WHITE, anchor="lm")
             draw.text(
                 (col_pct, y + 20),
-                _format_pct_range(base_seg.pct, full_seg.pct),
-                font=nte_font_origin(22),
+                pct,
+                font=pct_font,
                 fill=COLOR_SUBTEXT,
                 anchor="rm",
             )
@@ -549,7 +538,7 @@ async def draw_character_card_with_original(
     drive_rows = (len(suit_items) + 2) // 3
     drive_h = 0 if not suit_items else drive_rows * 554 + (drive_rows - 1) * GAP
     gear_h = 272 if suit_items or character.fork.id else 0
-    damage = _compute_damage(character)
+    damage = await _compute_damage(character)
     damage_h = _damage_section_height(damage) if damage is not None else 0
     height = (
         BODY_TOP

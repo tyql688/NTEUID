@@ -130,7 +130,7 @@ def extract_scope_at(sentence: str, start: int, end: int) -> str:
 
 
 def scope_matches(scope: str, ability_type: str, ability_name: str, segment_name: str) -> bool:
-    """段级匹配。ability_type / ability_name 来自资源（_AbilityProfile），绝不靠段名反推 type。
+    """按伤害来源匹配类型，按所属技能和条目匹配名称。
     多作用域（"|" 连接）命中任一子作用域即算（如「普攻和极限反击」同时管 melee 段与极限反击段）。"""
     if not scope:
         return True
@@ -141,6 +141,8 @@ def scope_matches(scope: str, ability_type: str, ability_name: str, segment_name
     if scope.startswith("ability:"):
         name = scope[len("ability:") :]
         return name in ability_name or name in segment_name
+    if scope.startswith("exact:"):
+        return segment_name == scope[len("exact:") :]
     if scope.startswith("segment:"):
         return scope[len("segment:") :] in segment_name
     return False

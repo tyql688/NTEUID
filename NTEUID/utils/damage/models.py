@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from math import fsum, isfinite
 from dataclasses import dataclass
 
 
 class ScaleStat(StrEnum):
-    """技能倍率挂靠的基础属性。倍率名后缀「防御力」「生命上限」决定挂靠对象，缺省挂攻击力。"""
+    """技能倍率挂靠的基础属性。按伤害效果的等级曲线选择。"""
 
     ATK = "atk"
     DEF = "def"
@@ -14,6 +15,48 @@ class ScaleStat(StrEnum):
     @property
     def label(self) -> str:
         return {ScaleStat.ATK: "攻击力", ScaleStat.DEF: "防御力", ScaleStat.HP: "生命上限"}[self]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BattleConditions:
+    """需要战斗现场提供的值。None 表示没有观测值。"""
+
+    nova_damage: float | None = None
+    mark_damage: float | None = None
+    collapse_damage: float | None = None
+    shared_damage: float | None = None
+    gold_held: int | None = None
+    gold_spent: int | None = None
+    delay_seconds: float = 5.0
+    signal: int = 3
+    sheep: str = "gun"
+    extra_partners: int = 1
+
+    def __post_init__(self) -> None:
+        if self.sheep not in ("gun", "syringe", "trumpet"):
+            raise ValueError("协助攻击需选择 gun、syringe 或 trumpet")
+        if self.signal not in (1, 2, 3) or self.extra_partners not in (0, 1, 2, 3):
+            raise ValueError("信号档位为 1 到 3，额外小贞数量为 0 到 3")
+        if any(
+            v is not None and (v < 0 or not isfinite(v))
+            for v in (
+                self.nova_damage,
+                self.mark_damage,
+                self.collapse_damage,
+                self.shared_damage,
+                self.gold_held,
+                self.gold_spent,
+                self.delay_seconds,
+            )
+        ):
+            raise ValueError("战斗条件必须是有限的非负数")
+
+
+@dataclass(frozen=True, slots=True)
+class SituationalDamage:
+    name: str
+    formula: str
+    amount: float | None
 
 
 class DamageScenario(StrEnum):
@@ -35,6 +78,7 @@ class PanelStats:
     crit_dmg: float  # 0-1
     general_dmg: float  # 0-1 通用伤害增强
     element_dmg: float  # 0-1 角色元素「异能伤害增强」
+    psychic_dmg: float | None = None
     base_atk: float = 0.0  # 白值，仅用于外部攻击力百分比增量
     base_defense: float = 0.0  # 防御白值，仅用于外部防御力百分比增量
     base_hpmax: float = 0.0  # 生命白值，仅用于外部生命上限百分比增量
@@ -77,21 +121,45 @@ NEUTRAL_BUNDLE = BuffBundle()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class SegmentDamage:
-    """单个伤害倍率条目（一段普攻 / 一个技能命中）的结算结果。"""
-
-    name: str
+class HitDamage:
+    effect_id: str
     pct: float
-    scale: ScaleStat
-    scale_value: float
     non_crit: float
     crit: float
     expected: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SegmentDamage:
+    """一个技能条目的逐击结果，合计前保留完整精度。"""
+
+    name: str
+    source: str
+    element: str
+    scale: ScaleStat
+    scale_value: float
+    hits: tuple[HitDamage, ...]
     dmg_bonus_mult: float
     final_dmg_mult: float
     crit_expected_mult: float
     def_mult: float
     res_mult: float
+
+    @property
+    def pct(self) -> float:
+        return fsum(hit.pct for hit in self.hits)
+
+    @property
+    def non_crit(self) -> float:
+        return fsum(hit.non_crit for hit in self.hits)
+
+    @property
+    def crit(self) -> float:
+        return fsum(hit.crit for hit in self.hits)
+
+    @property
+    def expected(self) -> float:
+        return fsum(hit.expected for hit in self.hits)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -128,6 +196,7 @@ class CharacterDamage:
     abilities: tuple[AbilityDamage, ...]
     context: DamageContext
     scenario: DamageScenario
+    missing_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -140,3 +209,4 @@ class DamageEstimate:
     single_proc_effects: int
     unparsed_effects: int
     orphan_effects: int
+    situational: tuple[SituationalDamage, ...] = ()
