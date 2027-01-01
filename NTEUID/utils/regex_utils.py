@@ -1,4 +1,5 @@
 """Fallback regex named-group extraction for GsCore / SayuCore events."""
+
 from __future__ import annotations
 
 import re
@@ -12,7 +13,7 @@ def _strip_prefix(text: str) -> str:
     lower = stripped.lower()
     for prefix in _FORCE_PREFIXES:
         if lower.startswith(prefix):
-            return stripped[len(prefix):].strip()
+            return stripped[len(prefix) :].strip()
     return stripped
 
 

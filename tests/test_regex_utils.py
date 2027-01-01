@@ -1,7 +1,7 @@
-import importlib.util
 import unittest
-from pathlib import Path
+import importlib.util
 from types import SimpleNamespace
+from pathlib import Path
 
 
 def load_regex_utils():
