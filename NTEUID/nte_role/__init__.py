@@ -37,6 +37,7 @@ from .stamina_push import (
     run_delete_all_stamina_subscriptions,
 )
 from ..utils.constants import COMMAND_NAME_PATTERN
+from ..utils.regex_utils import get_regex_dict
 from ..nte_config.nte_config import NTEConfig
 
 sv_nte_role_home = SV("nte角色面板")
@@ -90,15 +91,18 @@ async def nte_role_refresh(bot: Bot, ev: Event):
     await run_refresh_role_panel(bot, ev)
 
 
-@sv_nte_role_detail.on_regex(
+_ROLE_DETAIL_PATTERN = (
     # char_name 惰性匹配把可选 bot/最强 让给 scope/best；best=最强 → 该角色评分最强账号面板(bot=全服/空=本群)
-    rf"^(?P<char_name>{COMMAND_NAME_PATTERN}?)(?P<scope>bot)?(?P<best>最强)?(面板|信息|详情|面包|🍞)$",
-    block=True,
+    rf"^(?P<char_name>{COMMAND_NAME_PATTERN}?)(?P<scope>bot)?(?P<best>最强)?(面板|信息|详情|面包|🍞)$"
 )
+
+
+@sv_nte_role_detail.on_regex(_ROLE_DETAIL_PATTERN, block=True)
 async def nte_role_detail(bot: Bot, ev: Event):
-    char_name = ev.regex_dict["char_name"]
-    if ev.regex_dict.get("best"):
-        await run_strongest_panel(bot, ev, char_name, bot_scope=ev.regex_dict.get("scope") == "bot")
+    groups = get_regex_dict(ev, _ROLE_DETAIL_PATTERN)
+    char_name = groups["char_name"]
+    if groups.get("best"):
+        await run_strongest_panel(bot, ev, char_name, bot_scope=groups.get("scope") == "bot")
     else:
         await run_character_detail(bot, ev, char_name)
 
@@ -113,36 +117,40 @@ async def nte_delete_role_original_img(bot: Bot, ev: Event):
     await delete_original_character_panel_img(bot, ev)
 
 
-@sv_nte_role_panel_upload.on_regex(
-    rf"^上传(?P<char_name>{COMMAND_NAME_PATTERN})面板图$",
-    block=True,
-)
+_PANEL_UPLOAD_PATTERN = rf"^上传(?P<char_name>{COMMAND_NAME_PATTERN})面板图$"
+
+
+@sv_nte_role_panel_upload.on_regex(_PANEL_UPLOAD_PATTERN, block=True)
 async def nte_upload_role_panel_img(bot: Bot, ev: Event):
-    await upload_character_panel_img(bot, ev, ev.regex_dict["char_name"])
+    groups = get_regex_dict(ev, _PANEL_UPLOAD_PATTERN)
+    await upload_character_panel_img(bot, ev, groups["char_name"])
 
 
-@sv_nte_role_panel_delete.on_regex(
-    rf"^删除(?P<char_name>{COMMAND_NAME_PATTERN})面板图(?P<image_id>\S+)$",
-    block=True,
-)
+_PANEL_DELETE_PATTERN = rf"^删除(?P<char_name>{COMMAND_NAME_PATTERN})面板图(?P<image_id>\S+)$"
+
+
+@sv_nte_role_panel_delete.on_regex(_PANEL_DELETE_PATTERN, block=True)
 async def nte_delete_role_panel_img(bot: Bot, ev: Event):
-    await delete_character_panel_img_by_id(bot, ev, ev.regex_dict["char_name"], ev.regex_dict["image_id"])
+    groups = get_regex_dict(ev, _PANEL_DELETE_PATTERN)
+    await delete_character_panel_img_by_id(bot, ev, groups["char_name"], groups["image_id"])
 
 
-@sv_nte_role_panel_delete.on_regex(
-    rf"^删除(?P<char_name>{COMMAND_NAME_PATTERN})全部面板图$",
-    block=True,
-)
+_PANEL_DELETE_ALL_PATTERN = rf"^删除(?P<char_name>{COMMAND_NAME_PATTERN})全部面板图$"
+
+
+@sv_nte_role_panel_delete.on_regex(_PANEL_DELETE_ALL_PATTERN, block=True)
 async def nte_delete_all_role_panel_imgs(bot: Bot, ev: Event):
-    await delete_all_character_panel_imgs(bot, ev, ev.regex_dict["char_name"])
+    groups = get_regex_dict(ev, _PANEL_DELETE_ALL_PATTERN)
+    await delete_all_character_panel_imgs(bot, ev, groups["char_name"])
 
 
-@sv_nte_role_panel_list.on_regex(
-    rf"^(?P<char_name>{COMMAND_NAME_PATTERN})面板图列表$",
-    block=True,
-)
+_PANEL_LIST_PATTERN = rf"^(?P<char_name>{COMMAND_NAME_PATTERN})面板图列表$"
+
+
+@sv_nte_role_panel_list.on_regex(_PANEL_LIST_PATTERN, block=True)
 async def nte_list_role_panel_imgs(bot: Bot, ev: Event):
-    await list_character_panel_imgs(bot, ev, ev.regex_dict["char_name"])
+    groups = get_regex_dict(ev, _PANEL_LIST_PATTERN)
+    await list_character_panel_imgs(bot, ev, groups["char_name"])
 
 
 @sv_nte_role_panel_compress.on_fullmatch("压缩面板图", block=True)
@@ -150,15 +158,17 @@ async def nte_compress_role_panel_imgs(bot: Bot, ev: Event):
     await compress_character_panel_imgs(bot, ev)
 
 
-@sv_nte_role_rank.on_regex(
+_ROLE_RANK_PATTERN = (
     # 交替：board 分支(可选前置 bot)+「最强排行」字面量 = 每角色最强榜；否则走原单角色排名(scope 中置 bot/群)
     rf"^(?:(?P<board_bot>bot)?(?P<board>最强排行)"
     rf"|(?P<char_name>{COMMAND_NAME_PATTERN}?)(?P<scope>bot|群)?"
-    rf"(?:最强)?(?:评分)?(?:排名|排行榜|排行))$",
-    block=True,
+    rf"(?:最强)?(?:评分)?(?:排名|排行榜|排行))$"
 )
+
+
+@sv_nte_role_rank.on_regex(_ROLE_RANK_PATTERN, block=True)
 async def nte_role_rank(bot: Bot, ev: Event):
-    d = ev.regex_dict
+    d = get_regex_dict(ev, _ROLE_RANK_PATTERN)
     if d.get("board"):
         await run_strongest_board(bot, ev, bot_scope=d.get("board_bot") == "bot")
     elif d.get("scope") == "bot":
@@ -192,9 +202,13 @@ async def nte_realtime(bot: Bot, ev: Event):
     await run_realtime(bot, ev)
 
 
-@sv_nte_stamina_sub.on_regex(r"^(订阅体力推送|订阅体力|体力订阅)\s*(?P<threshold>\d*)$")
+_STAMINA_SUB_PATTERN = r"^(订阅体力推送|订阅体力|体力订阅)\s*(?P<threshold>\d*)$"
+
+
+@sv_nte_stamina_sub.on_regex(_STAMINA_SUB_PATTERN)
 async def nte_sub_stamina(bot: Bot, ev: Event):
-    await run_subscribe_stamina(bot, ev, ev.regex_dict.get("threshold", ""))
+    groups = get_regex_dict(ev, _STAMINA_SUB_PATTERN)
+    await run_subscribe_stamina(bot, ev, groups.get("threshold", ""))
 
 
 @sv_nte_stamina_sub.on_fullmatch(("取消订阅体力", "退订体力", "取消体力订阅"))
