@@ -6,6 +6,7 @@ from gsuid_core.models import Event
 
 from .scratch_model import ScratchRankKind, ScratchRankBoard, ScratchRankScope
 from .scratch_service import send_scratch_card, send_scratch_rank
+from ..utils.regex_utils import get_regex_dict
 
 sv_nte_scratch = SV("nte刮刮乐")
 sv_nte_scratch_rank = SV("nte刮刮乐排行", priority=2)
@@ -42,7 +43,7 @@ async def nte_scratch_cmd(bot: Bot, ev: Event) -> None:
 
 @sv_nte_scratch_rank.on_regex(_RANK_PATTERN, block=True)
 async def nte_scratch_rank_cmd(bot: Bot, ev: Event) -> None:
-    groups = ev.regex_dict
+    groups = get_regex_dict(ev, _RANK_PATTERN)
     time_word = groups["time_before"]
     if time_word is None:
         time_word = groups["time_after"]
